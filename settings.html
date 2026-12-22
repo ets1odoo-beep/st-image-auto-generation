@@ -129,6 +129,64 @@
             Off means generation can start as soon as a complete &lt;pic&gt; tag appears while the AI is streaming. On waits until the full message is done.
         </div>
 
+        <div class="flex-container flexnowrap">
+            <label for="image_generation_draw_mode" class="flex1">Draw Mode</label>
+            <select id="image_generation_draw_mode" class="text_pole widthNatural margin0">
+                <option value="vir-first">VIR first: after the reply and its vir packet</option>
+                <option value="stream-draft">Stream draft: mid-stream (old)</option>
+            </select>
+        </div>
+        <div class="image-auto-help">
+            VIR first waits until FF4 VIR has stored this reply's ```vir packet, so the look lock below reads this reply's rows. It gives up after the timeout below and draws anyway. With the look lock off nothing reads the rows at draw time, so Stream draft loses nothing.
+        </div>
+        <label class="checkbox_label" for="image_generation_look_lock">
+            <input id="image_generation_look_lock" type="checkbox">
+            <span>Look lock (rewrites each "Name is ..." sentence with the stored VIR row and adds a hair line)</span>
+        </label>
+        <div class="image-auto-help">
+            Off: the AI's picture prompt is sent to the image model exactly as written.
+        </div>
+        <div class="image-auto-help"><b>Edits to the AI's picture prompt (all off = drawn exactly as written)</b></div>
+        <label class="checkbox_label" for="image_generation_edit_urls"><input id="image_generation_edit_urls" type="checkbox"><span>Remove URLs</span></label>
+        <label class="checkbox_label" for="image_generation_edit_weights"><input id="image_generation_edit_weights" type="checkbox"><span>Remove (word:1.2) weights</span></label>
+        <label class="checkbox_label" for="image_generation_edit_genParams"><input id="image_generation_edit_genParams" type="checkbox"><span>Remove generation settings</span></label>
+        <label class="checkbox_label" for="image_generation_edit_quotes"><input id="image_generation_edit_quotes" type="checkbox"><span>Double quotes to single quotes</span></label>
+        <label class="checkbox_label" for="image_generation_edit_negations"><input id="image_generation_edit_negations" type="checkbox"><span>Strip no/without phrases (Anima profile)</span></label>
+        <label class="checkbox_label" for="image_generation_edit_makeup"><input id="image_generation_edit_makeup" type="checkbox"><span>Rewrite makeup wear words</span></label>
+        <label class="checkbox_label" for="image_generation_edit_artifactWords"><input id="image_generation_edit_artifactWords" type="checkbox"><span>Remove duplicate/extra-people words</span></label>
+        <label class="checkbox_label" for="image_generation_edit_fieldLabels"><input id="image_generation_edit_fieldLabels" type="checkbox"><span>Strip leading labels</span></label>
+        <label class="checkbox_label" for="image_generation_edit_lengthCap"><input id="image_generation_edit_lengthCap" type="checkbox"><span>Cut over-long prompts at the profile cap</span></label>
+        <label class="checkbox_label" for="image_generation_edit_peopleCount"><input id="image_generation_edit_peopleCount" type="checkbox"><span>Rewrite the people-count sentence</span></label>
+        <label class="checkbox_label" for="image_generation_edit_noTextCloser"><input id="image_generation_edit_noTextCloser" type="checkbox"><span>Append the no-text ending (Krea2 profile)</span></label>
+        <div class="flex-container flexnowrap">
+            <label for="image_generation_vir_wait" class="flex1">VIR wait timeout (ms)</label>
+            <input id="image_generation_vir_wait" class="text_pole widthUnset image-auto-compact-input" type="number" min="0" max="60000" step="500">
+        </div>
+        <div class="flex-container flexnowrap">
+            <label for="image_generation_seed_mode" class="flex1">Seed</label>
+            <select id="image_generation_seed_mode" class="text_pole widthNatural margin0">
+                <option value="chat">One seed per chat</option>
+                <option value="character">Per chat and person in frame</option>
+                <option value="random">Random each picture</option>
+                <option value="workflow">Workflow's own seed (no seed argument)</option>
+            </select>
+        </div>
+        <div class="flex-container flexnowrap">
+            <label for="image_generation_chat_seed" class="flex1">This chat's seed</label>
+            <input id="image_generation_chat_seed" class="text_pole widthUnset image-auto-compact-input" type="number" min="0" step="1">
+            <div id="image_generation_chat_seed_reroll" class="menu_button menu_button_icon" title="New random seed for this chat"><i class="fa-solid fa-dice"></i></div>
+        </div>
+        <div class="image-auto-help">
+            One seed per chat keeps the same framing on the same noise, which keeps a face stable between pictures. Needs "seed": "%seed%" in the ComfyUI workflow; a workflow with a fixed number ignores the argument.
+        </div>
+        <label class="checkbox_label" for="image_generation_two_canvas">
+            <span>One canvas per shot class</span>
+            <input type="checkbox" id="image_generation_two_canvas" class="checkbox">
+        </label>
+        <div class="image-auto-help">
+            Close-ups and squares use the portrait canvas, landscapes the scene canvas, so the same framing gets the same noise (a fixed seed gives a different face on every canvas size).
+        </div>
+
         <label class="checkbox_label" for="image_generation_debug">
             <span>Debug Logs</span>
             <input type="checkbox" id="image_generation_debug" class="checkbox">

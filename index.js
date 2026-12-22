@@ -2,7 +2,7 @@
 // The following are examples of some basic extension functionality
 
 //You'll likely need to import extension_settings, getContext, and loadExtensionSettings from extensions.js
-import { extension_settings, getContext } from '../../../extensions.js';
+import { extension_settings, getContext, saveMetadataDebounced } from '../../../extensions.js';
 //You'll likely need to import some other functions from the main script
 import {
     saveSettingsDebounced,
@@ -77,6 +77,16 @@ function getActiveProfile() {
     const stored = extension_settings[extensionName]?.profiles?.[name] || {};
     return { name, ...PROFILE_DEFAULTS[name], ...stored };
 }
+const EDIT_KEYS = ['urls', 'weights', 'genParams', 'quotes', 'negations', 'makeup', 'artifactWords', 'fieldLabels', 'lengthCap', 'peopleCount', 'noTextCloser'];
+// 1.23.0 "edit nothing": once per install every edit switch and the look lock go off. Returns true when settings changed.
+function applyEditNothingMigration(cfg) {
+    if (!cfg || cfg.editNothingV1Applied === true) return false;
+    cfg.edits = {};
+    for (const key of EDIT_KEYS) cfg.edits[key] = false;
+    cfg.lookLock = false;
+    cfg.editNothingV1Applied = true;
+    return true;
+}
 function ensureProfiles(cfg) {
     let changed = false;
     if (!cfg.profiles || typeof cfg.profiles !== 'object') { cfg.profiles = {}; changed = true; }
@@ -95,6 +105,43 @@ function mirrorActivePrompt(cfg) {
     const name = PROFILE_NAMES.includes(cfg.profile) ? cfg.profile : 'krea2';
     const prompt = cfg.profiles?.[name]?.prompt;
     if (typeof prompt === 'string' && cfg.promptInjection) cfg.promptInjection.prompt = prompt;
+}
+// Applies a profile the way the dropdown does: template mirror, the profile's remembered resolution table, UI,
+// prompt injection. `why` is shown in the toast ('' = the dropdown itself). Returns true when the profile changed.
+function applyProfile(name, why = '') {
+    const cfg = extension_settings[extensionName];
+    const next = PROFILE_NAMES.includes(name) ? name : 'krea2';
+    const changed = cfg.profile !== next;
+    cfg.profile = next;
+    ensureProfiles(cfg);
+    mirrorActivePrompt(cfg);
+    const resName = cfg.profiles[next].resolutionProfile;
+    if (RESOLUTION_PROFILES[resName]) {
+        cfg.resolutionPresets = JSON.parse(JSON.stringify(RESOLUTION_PROFILES[resName]));
+        cfg.resolutionProfile = resName;
+    }
+    try { updateUI(); } catch { /* settings panel not built yet */ }
+    saveSettingsDebounced();
+    refreshImagePromptInjection();
+    if (changed || !why) {
+        toastr.info(`Image profile: ${profileLabel(next)}${RESOLUTION_PROFILES[resName] ? ` (resolution ${resName.replace(/_/g, ' ')})` : ''}${why ? `, ${why}` : ''}.`);
+    }
+    return changed;
+}
+// The profile follows the chat-completion preset's name: "Anima" -> anima, "Krea" -> krea2, any other name keeps the
+// current pick (the dropdown stays a manual override until the next preset change). A Krea2 profile left under the
+// Anima preset locked the full rows, appended the "no text" closer and drew 1.5-2 MP canvases (Albedo and Raiden
+// chats, 2026-11-04).
+function profileForPreset(presetName) {
+    const n = String(presetName || '');
+    if (/anima/i.test(n)) return 'anima';
+    if (/krea/i.test(n)) return 'krea2';
+    return '';
+}
+function followPreset(presetName) {
+    const want = profileForPreset(presetName);
+    if (!want || want === getProfileName()) return false;
+    return applyProfile(want, `follows the preset "${String(presetName)}"`);
 }
 
 // 默认设置
@@ -146,6 +193,18 @@ const defaultSettings = {
     queueConcurrency: 1,
     generationDelayMs: 0,
     skipStreamingPregeneration: false,
+    // 1.22.0: when to draw. 'vir-first' (default) draws after the reply ends AND FF4 VIR has stored this reply's
+    // ```vir packet (its 'ff4-vir:parsed' event), so every picture, a character's first one included, is drawn with
+    // the rows of this reply; 'stream-draft' is the old behaviour (draw mid-stream from the previous reply's rows).
+    drawMode: 'vir-first',
+    virWaitTimeoutMs: 10000,
+    // 1.22.0: seed policy. 'chat' = one seed per chat (chat_metadata.imageAutoSeed); 'character' = that seed mixed
+    // with the one person in frame; 'random' = a new seed per picture; 'workflow' = no seed argument. Needs
+    // "seed": "%seed%" in the ComfyUI workflow.
+    seedMode: 'chat',
+    // 1.22.0: one canvas per shot class (closeup/square -> portrait canvas, landscape -> scene canvas) so the same
+    // framing gets the same noise and the same face.
+    twoCanvasMode: true,
     debug: false,
     resolutionProfile: 'custom',
     // v1.5 quality + safety settings
@@ -155,7 +214,9 @@ const defaultSettings = {
     // Image Generation "Common prompt prefix", which is visible in the UI.
     qualityPrefix: '',
     qualityPrefixAuto: false,  // auto-prepend qualityPrefix if missing from the prompt
-    sanitizePrompts: true,     // strip SD weight syntax, negations, URLs, fancy quotes
+    sanitizePrompts: true,     // no longer read (1.23.0: see edits)
+    // 1.23.0: one switch per edit made to the AI's picture prompt before drawing; all off = drawn exactly as written.
+    edits: { urls: false, weights: false, genParams: false, quotes: false, negations: false, makeup: false, artifactWords: false, fieldLabels: false, lengthCap: false, peopleCount: false, noTextCloser: false },
     virDriftWarn: false,       // warn when a VIR character is named without appearance terms
     enableDedupe: true,        // same prompt+type twice in one reply → one gen, two embeds
     // OFF by user decision: an invented pic is worse than no pic. A tagless
@@ -356,23 +417,26 @@ const SD_WEIGHT_BRACKET_RE = /\[([^\[\]]*?):\s*-?\d+(?:\.\d+)?\s*\]/g;
 const GEN_PARAM_RE = /\b(?:steps|seed|cfg|sampler|scheduler|negative[_ ]?prompt|variant)\s*[:=]\s*\S+/gi;
 
 function sanitizeForAnimaQwen(prompt) {
+    // 1.23.0: every edit below has its own switch in cfg.edits, all off by default ("edit nothing"); the old
+    // sanitizePrompts / fixMakeupWords settings are no longer read. With every switch off the prompt is returned as is.
     const cfg = extension_settings[extensionName] || {};
-    if (cfg.sanitizePrompts === false) return String(prompt || '').trim();
-    let text = String(prompt || '');
+    const ed = cfg.edits || {};
+    let text = String(prompt || '').trim();
     if (!text) return '';
+    const original = text;
 
     // 1) URLs (would otherwise paint themselves as text into the image)
-    text = text.replace(/https?:\/\/\S+/gi, ' ');
+    if (ed.urls === true) text = text.replace(/https?:\/\/\S+/gi, ' ');
     // 2) SD weight syntax — keep the inner word, drop the multiplier
-    text = text.replace(SD_WEIGHT_PAREN_RE, '$1').replace(SD_WEIGHT_BRACKET_RE, '$1');
+    if (ed.weights === true) text = text.replace(SD_WEIGHT_PAREN_RE, '$1').replace(SD_WEIGHT_BRACKET_RE, '$1');
     // 3) Generation params accidentally embedded
-    text = text.replace(GEN_PARAM_RE, ' ');
+    if (ed.genParams === true) text = text.replace(GEN_PARAM_RE, ' ');
     // 4) Fancy quotes → straight; collapse straight doubles to singles
-    text = text.replace(/[“”]/g, "'").replace(/"/g, "'");
+    if (ed.quotes === true) text = text.replace(/[“”]/g, "'").replace(/"/g, "'");
     // 5) Negation phrases, Anima profile only: its small Qwen3-0.6B encoder paints
     //    the noun, so "no extra people" → extra people. Krea 2's Qwen3-4B encoder
     //    understands negations, so the Krea2 profile keeps them as written.
-    const stripNeg = getActiveProfile().stripNegations === true;
+    const stripNeg = ed.negations === true && getActiveProfile().stripNegations === true;
     if (stripNeg) text = text.replace(LIMITER_WORD_RE, '');
     const negMatches = stripNeg ? text.match(NEG_WORD_RE) : null;
     if (negMatches?.length) {
@@ -385,7 +449,7 @@ function sanitizeForAnimaQwen(prompt) {
     // 5b) Makeup wear words draw as injuries (smudged lipstick -> blood on the
     //     chin, dark circles under smudged mascara -> a black eye). Keep the
     //     colour, drop the wear; tears stay as tracks on the cheeks.
-    if (cfg.fixMakeupWords !== false) {
+    if (ed.makeup === true) {
         text = text
             // a print left on someone stays a print
             .replace(/\b(?:a\s+)?(?:faint\s+red\s+)?(?:lipstick|lip)\s+(?:print|mark|smear|smudge)s?\s+(?:on|across|at)\s+(his|her|their)\s+([\w-]+)/gi, 'a faint red lip print on $1 $2')
@@ -401,23 +465,26 @@ function sanitizeForAnimaQwen(prompt) {
     // 6) Standalone problem descriptors that cause artifacts. "extra" is kept as
     //    an ordinary word ("extra large breasts", "extra long hair"); only the
     //    negative-prompt leaks about anatomy are removed.
-    text = text.replace(/\b(duplicate|duplicates|multiple\s+heads|extra\s+(?:limbs?|fingers?|digits?|heads?|arms?|legs?|hands?|feet|eyes|people|persons?))\b/gi, ' ');
+    if (ed.artifactWords === true) text = text.replace(/\b(duplicate|duplicates|multiple\s+heads|extra\s+(?:limbs?|fingers?|digits?|heads?|arms?|legs?|hands?|feet|eyes|people|persons?))\b/gi, ' ');
     // 6b) Field labels at a sentence start ("Style:", "Lighting:", "Expression:") are dropped: Krea 2's Qwen3-VL
     //     encoder reads labels as text to draw (Comfy-Org template PR #1313), and the prose works the same without them.
-    text = text.replace(/\b(His|Her|Their)\s+expression:\s+/g, '$1 face shows ')
+    if (ed.fieldLabels === true) text = text.replace(/\b(His|Her|Their)\s+expression:\s+/g, '$1 face shows ')
                .replace(/(^|[.!?]\s+)(?:[A-Z][a-z]+(?:\s[a-z]+)?):\s+(?=[A-Za-z])/g, '$1');
-    // 7) Whitespace / dangling punctuation cleanup
-    text = text.replace(/\s+([.,;:!?])/g, '$1')
-               .replace(/[.,;:]\s*([.,;:])/g, '$1')
-               .replace(/\s+/g, ' ')
-               .trim();
-    // 8) Runaway guard, per profile. Anima's small encoder stops reading long
-    //    prompts (1800); the Krea2 tokenizer is uncapped (comfy/text_encoders/
-    //    krea2.py → Qwen3VL, max_length 99999999), and cutting at 1800 was
-    //    dropping the last person's clothing and the room line (6000). Cut on a
+    // 7) Whitespace / dangling punctuation cleanup, only when one of the edits above changed the text
+    if (text !== original) {
+        text = text.replace(/\s+([.,;:!?])/g, '$1')
+                   .replace(/[.,;:]\s*([.,;:])/g, '$1')
+                   .replace(/\s+/g, ' ')
+                   .trim();
+    }
+    // 8) Runaway guard, per profile. Neither tokenizer truncates (comfy/
+    //    text_encoders anima.py and krea2.py, max_length 99999999). Anima still drew
+    //    a prompt's last sentence at 2500 characters in the 2026-11-01 lab at three
+    //    seeds, but this cap stays at 1800 by the user's choice, so the preset keeps
+    //    prompts under it. Krea2 keeps 6000. Cut on a
     //    sentence end so a runaway prompt never ends mid-description.
     const MAX_PROMPT_CHARS = Number(getActiveProfile().maxPromptChars) || 6000;
-    if (text.length > MAX_PROMPT_CHARS) {
+    if (ed.lengthCap === true && text.length > MAX_PROMPT_CHARS) {
         const head = text.slice(0, MAX_PROMPT_CHARS);
         const sentenceEnd = head.lastIndexOf('. ');
         const space = head.lastIndexOf(' ');
@@ -533,6 +600,16 @@ function lockLookSentences(prompt, copies, opts = {}) {
     for (const m of text.matchAll(/\bfrom behind ([A-Z][\w'-]+)|\b([A-Z][\w'-]+)(?:'s)? back(?: is)? to the camera|\bshows ([A-Z][\w'-]+) from behind|\b([A-Z][\w'-]+) (?:walks|walking) away from the camera|\b([A-Z][\w'-]+)[^.;]{0,40}\bwith (?:her|his|their) back to the camera/g)) {
         const n = m.slice(1).find(Boolean); if (n) rearNames.add(n.toLowerCase());
     }
+    // Anima's 0.6B encoder reads the comma row as global tags: a woman's "low ponytail" fragment was drawn on
+    // the man beside her in three pictures (Aoi chat, 2026-11-01). A/B at seed 1947: the fragment, "tied in a low
+    // ponytail" and an undercut for him all bled; an owner sentence ("Aoi's hair is ... low ponytail") placed
+    // after the locked row, with the row left intact, kept each person's hair. Added only when two or more
+    // stored people are named in the prompt.
+    const namesInText = Object.values(copies).filter(c => c?.name && new RegExp('\\b' + String(c.name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i').test(text)).length;
+    const HAIR_STYLE_RE = /\b(hair|bangs|fringe|ponytails?|twin ?tails?|pigtails?|braids?|plaits?|bun|buns|undercut|buzz ?cut|crew cut|bob|mohawk|dreadlocks|afro|ribbon|forehead)\b/i;
+    // Body hair is not a hairstyle: a row's "black armpit hair" reached the picture as "Albedo's hair is ..., black
+    // armpit" (Albedo chat, 2026-11-04).
+    const BODY_HAIR_RE = /\b(armpit|underarm|pubic|chest|body|leg|arm|facial|back)\s+hair\b|\bhairy\b|\bstubble\b/i;
     for (const c of Object.values(copies)) {
         const name = String(c?.name || '').trim();
         if (!name) continue;
@@ -593,9 +670,30 @@ function lockLookSentences(prompt, copies, opts = {}) {
                 if (nameRe.test(mid)) mid = mid.replace(nameRe, '').trim();
                 const rest = headText.replace(nameRe, '').trim();
                 if (rest && mid.toLowerCase().startsWith(rest.toLowerCase())) mid = mid.slice(rest.length).trim();
+                // The short name differs from the full name ("Raiden Shogun from Genshin Impact is" against the head
+                // "Raiden Ei from Genshin Impact"): the model's own "from <source>" is already in the head, so it is
+                // dropped instead of read twice (Raiden chat, 2026-11-04).
+                const srcTail = (headText.match(/\bfrom\b.*$/i) || [''])[0].trim();
+                if (srcTail && mid.toLowerCase().startsWith(srcTail.toLowerCase())) mid = mid.slice(srcTail.length).trim();
                 headOut = (pre ? name + ' ' + pre : '') + (mid ? headText + ' ' + mid + ' is ' : headText + ' is ');
             }
-            text = text.slice(0, m.index) + headOut + article + ' ' + body + keep + text.slice(m.index + m[0].length);
+            let hairSentence = '';
+            if (namesInText >= 2 && !closeup) {
+                // Only a leading or trailing "hair" is dropped ("long brown hair" -> "long brown"); a noun in the
+                // middle stays ("bare forehead with hair pushed back" lost its "hair" and read "with pushed back").
+                const hairFrags = frags.filter(f => HAIR_STYLE_RE.test(f) && !BODY_HAIR_RE.test(f)).map(f => f.replace(/^\s*hair\b\s*|\s*\bhair\s*$/i, '').replace(/\s{2,}/g, ' ').trim()).filter(Boolean);
+                if (hairFrags.length) hairSentence = ` ${name}'s hair is ${hairFrags.join(', ')}.`;
+            }
+            // m[0] stops right before the sentence's full stop (lookahead), so the stop is the next character.
+            const after = text.slice(m.index + m[0].length);
+            let before = text.slice(0, m.index);
+            // The model already wrote the full name ("Azuma Hisato is"): the match starts at the short name, so
+            // the words of the row head that precede it must not be glued on again ("Azuma Azuma Hisato is").
+            if (headText) {
+                const prefix = headText.slice(0, headText.toLowerCase().indexOf(name.toLowerCase())).trim();
+                if (prefix) before = before.replace(new RegExp('\\b' + prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s+$', 'i'), '');
+            }
+            text = before + headOut + article + ' ' + body + keep + after.slice(0, 1) + hairSentence + after.slice(1);
             break;
         }
     }
@@ -603,7 +701,7 @@ function lockLookSentences(prompt, copies, opts = {}) {
 }
 async function lockIdentityLook(prompt) {
     if (typeof window.ff4VirGetPicCopies !== 'function') return prompt;
-    if (extension_settings[extensionName]?.lookLock === false) return prompt;
+    if (extension_settings[extensionName]?.lookLock !== true) return prompt;
     try {
         const copies = await window.ff4VirGetPicCopies();
         const out = lockLookSentences(prompt, copies, { lookRow: getActiveProfile().lookRow });
@@ -619,7 +717,7 @@ function buildEffectivePrompt(rawPrompt) {
     let p = sanitizeForAnimaQwen(rawPrompt);
     p = ensureQualityPrefix(p);
     p = applyLoraTriggers(p);
-    p = normalizePromptPeopleCount(p);
+    if (extension_settings[extensionName]?.edits?.peopleCount === true) p = normalizePromptPeopleCount(p);
     const charPrefix = getCharacterSDPrefix();
     if (charPrefix) {
         // Don't double-prepend a per-character SD prefix that already sits
@@ -632,7 +730,7 @@ function buildEffectivePrompt(rawPrompt) {
     }
     // Krea 2 profile: the official template's closing sentence, appended last so no cleaner
     // step can touch it; only words the prompt quotes on purpose are meant to be drawn.
-    if (getActiveProfile().noTextSuffix && !/pure imagery only/i.test(p)) {
+    if (extension_settings[extensionName]?.edits?.noTextCloser === true && getActiveProfile().noTextSuffix && !/pure imagery only/i.test(p)) {
         p = p.replace(/\s*$/, '') + ' Absolutely no text, no typography, no letters, no words, no numbers, no logos, no watermark, no captions, pure imagery only.';
     }
     return p;
@@ -703,7 +801,10 @@ function normalizeImageType(imageType) {
 function resolveResolution(imageType) {
     const settings = extension_settings[extensionName];
     const presets = (settings && settings.resolutionPresets) || defaultSettings.resolutionPresets;
-    const type = normalizeImageType(imageType);
+    let type = normalizeImageType(imageType);
+    // 1.22.0: two canvases. A fixed seed gives a different face on every canvas size (the noise differs), so
+    // close-ups and squares share the portrait canvas and landscapes the scene canvas.
+    if (settings?.twoCanvasMode !== false) type = (type === 'closeup' || type === 'square') ? 'portrait' : type === 'landscape' ? 'scene' : type;
     return presets[type] || { width: 512, height: 512 };
 }
 
@@ -764,6 +865,13 @@ function updateUI() {
         $('#image_generation_delay').val(
             extension_settings[extensionName].generationDelayMs || 0,
         );
+        $('#image_generation_draw_mode').val(extension_settings[extensionName].drawMode || 'vir-first');
+        $('#image_generation_look_lock').prop('checked', extension_settings[extensionName].lookLock === true);
+        for (const key of EDIT_KEYS) $(`#image_generation_edit_${key}`).prop('checked', extension_settings[extensionName].edits?.[key] === true);
+        $('#image_generation_vir_wait').val(extension_settings[extensionName].virWaitTimeoutMs ?? 10000);
+        $('#image_generation_seed_mode').val(extension_settings[extensionName].seedMode || 'chat');
+        $('#image_generation_chat_seed').val(peekChatSeed() ?? '');
+        $('#image_generation_two_canvas').prop('checked', extension_settings[extensionName].twoCanvasMode !== false);
         $('#image_generation_skip_streaming').prop(
             'checked',
             Boolean(extension_settings[extensionName].skipStreamingPregeneration),
@@ -900,6 +1008,12 @@ async function loadSettings() {
             console.log(`[${extensionName}] Applied v9.0 image profiles: profile=${cfg.profile}, templates reset to the bundled Anima/Krea2 defaults.`);
         }
         if (ensureProfiles(extension_settings[extensionName])) settingsChanged = true;
+        if (applyEditNothingMigration(extension_settings[extensionName])) settingsChanged = true;
+        // v1.20.0 moved the stored Anima cap to 3000; there is no UI for it, so it goes back to the bundled value.
+        if (extension_settings[extensionName].profiles.anima.maxPromptChars === 3000) {
+            extension_settings[extensionName].profiles.anima.maxPromptChars = PROFILE_DEFAULTS.anima.maxPromptChars;
+            settingsChanged = true;
+        }
 
         // Auto-migrate previous bundled prompt contracts to the current
         // strengthened anchor-based version. This updates installs that still
@@ -1056,7 +1170,7 @@ async function loadSettings() {
 
         for (const key of [
             'profile',
-            'queueConcurrency', 'generationDelayMs', 'skipStreamingPregeneration', 'debug', 'resolutionProfile',
+            'queueConcurrency', 'generationDelayMs', 'skipStreamingPregeneration', 'drawMode', 'virWaitTimeoutMs', 'seedMode', 'twoCanvasMode', 'debug', 'resolutionProfile',
             'negativePrompt', 'qualityPrefix', 'qualityPrefixAuto', 'sanitizePrompts', 'virDriftWarn', 'enableDedupe', 'allowFallbackTagInsertion', 'fallbackOnlyWhenZero', 'maxPicsPerMessage', 'loraTriggers', 'lastPicAudit',
         ]) {
             if (extension_settings[extensionName][key] === undefined) {
@@ -1106,20 +1220,7 @@ async function createSettings(settingsHtml) {
     // Image profile select: switches the template, look row, no-text closer,
     // prompt cap and this profile's remembered resolution preset.
     $('#image_generation_profile').on('change', function () {
-        const cfg = extension_settings[extensionName];
-        const name = PROFILE_NAMES.includes($(this).val()) ? $(this).val() : 'krea2';
-        cfg.profile = name;
-        ensureProfiles(cfg);
-        mirrorActivePrompt(cfg);
-        const resName = cfg.profiles[name].resolutionProfile;
-        if (RESOLUTION_PROFILES[resName]) {
-            cfg.resolutionPresets = JSON.parse(JSON.stringify(RESOLUTION_PROFILES[resName]));
-            cfg.resolutionProfile = resName;
-        }
-        updateUI();
-        saveSettingsDebounced();
-        refreshImagePromptInjection();
-        toastr.info(`Image profile: ${profileLabel(name)}${RESOLUTION_PROFILES[resName] ? ` (resolution ${resName.replace(/_/g, ' ')})` : ''}.`);
+        applyProfile(PROFILE_NAMES.includes($(this).val()) ? $(this).val() : 'krea2');
     });
 
     $('#prompt_injection_text').on('input', function () {
@@ -1175,6 +1276,40 @@ async function createSettings(settingsHtml) {
         saveSettingsDebounced();
     });
 
+    $('#image_generation_draw_mode').on('change', function () {
+        extension_settings[extensionName].drawMode = String($(this).val()) === 'stream-draft' ? 'stream-draft' : 'vir-first';
+        saveSettingsDebounced();
+    });
+    // 1.22.1: the look lock is the one place the AI's prompt is rewritten; the user can now switch it off.
+    $('#image_generation_look_lock').on('change', function () {
+        extension_settings[extensionName].lookLock = $(this).prop('checked');
+        saveSettingsDebounced();
+    });
+    // 1.23.0: one switch per edit made to the AI's picture prompt (all off = drawn exactly as written).
+    for (const key of EDIT_KEYS) {
+        $(`#image_generation_edit_${key}`).on('change', function () {
+            const cfg = extension_settings[extensionName];
+            if (!cfg.edits || typeof cfg.edits !== 'object') cfg.edits = {};
+            cfg.edits[key] = $(this).prop('checked') === true;
+            saveSettingsDebounced();
+        });
+    }
+    $('#image_generation_vir_wait').on('input', function () {
+        const value = Math.max(0, Math.min(60000, parseInt(String($(this).val())) || 0));
+        extension_settings[extensionName].virWaitTimeoutMs = value;
+        saveSettingsDebounced();
+    });
+    $('#image_generation_seed_mode').on('change', function () {
+        const v = String($(this).val());
+        extension_settings[extensionName].seedMode = ['chat', 'character', 'random', 'workflow'].includes(v) ? v : 'chat';
+        saveSettingsDebounced();
+    });
+    $('#image_generation_chat_seed').on('change', function () { setChatSeed($(this).val()); });
+    $('#image_generation_chat_seed_reroll').on('click', function () { setChatSeed(randomSeed()); $('#image_generation_chat_seed').val(peekChatSeed() ?? ''); });
+    $('#image_generation_two_canvas').on('change', function () {
+        extension_settings[extensionName].twoCanvasMode = $(this).prop('checked');
+        saveSettingsDebounced();
+    });
     $('#image_generation_skip_streaming').on('change', function () {
         extension_settings[extensionName].skipStreamingPregeneration = $(this).prop('checked');
         saveSettingsDebounced();
@@ -1381,7 +1516,101 @@ function getMissCounter() {
 // prompts) also end with GENERATION_ENDED and used to re-count the same
 // message every time. The counters are debug aids and are no longer saved.
 let _picMissEligible = false;
+// ───────────────────────── 1.22.0: vir-first gate, seed policy, per-picture record ─────────────────────────
+// FF4 VIR emits 'ff4-vir:parsed' once it has stored a reply's ```vir packet (and sets window.ff4VirLastParsed). In
+// vir-first mode the pictures of that reply wait for it, so a character's first picture is drawn with the row the model
+// created in the same reply instead of nothing, and a clothing change of this beat is already stored. The prompt text
+// itself is never rewritten here.
+window.stImageAutoGenSent = window.stImageAutoGenSent || new Map();
+let _lastGenStartedAt = 0;
+function waitForVirParse(messageId, { timeoutMs = 10000 } = {}) {
+    if (typeof window.ff4VirGetPicCopies !== 'function') return Promise.resolve('absent');
+    const last = window.ff4VirLastParsed;
+    if (last && last.disabled) return Promise.resolve('disabled');
+    if (last && last.messageId === messageId && last.at >= _lastGenStartedAt) return Promise.resolve('already');
+    return new Promise(resolve => {
+        let done = false;
+        let timer = null;
+        const finish = (why) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            try { eventSource.removeListener?.('ff4-vir:parsed', onParsed); } catch { /* ignore */ }
+            resolve(why);
+        };
+        const onParsed = (data) => {
+            if (data?.disabled) return finish('disabled');
+            if (data?.messageId === messageId) finish('event');
+        };
+        timer = setTimeout(() => finish('timeout'), Math.max(0, timeoutMs));
+        eventSource.on('ff4-vir:parsed', onParsed);
+    });
+}
+async function gateOnVir(messageId, isGreeting) {
+    const cfg = extension_settings[extensionName] || {};
+    if (String(cfg.drawMode || 'vir-first') === 'stream-draft') return 'off';
+    // A greeting or a recovery pass after a reload has no generation to wait for.
+    if (isGreeting || !_lastGenStartedAt) return 'idle';
+    const timeoutMs = Number(cfg.virWaitTimeoutMs) || 10000;
+    const gate = await waitForVirParse(messageId, { timeoutMs });
+    if (gate === 'timeout') console.warn(`[${extensionName}] FF4 VIR did not report this reply's packet within ${timeoutMs} ms; drawing with the previous rows.`);
+    debugLog('vir gate', { messageId, gate });
+    return gate;
+}
+// Seed policy. One seed per chat keeps the same framing on the same noise, which is what keeps a face stable from
+// picture to picture (text + one seed, the StoryVid finding). The /sd command maps seed= onto the workflow's %seed%.
+function hashSeed(text) {
+    let h = 2166136261;
+    const s = String(text || '');
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+    return (h % 2147483646) + 1;
+}
+function randomSeed() { return Math.floor(Math.random() * 2147483646) + 1; }
+function peekChatSeed() {
+    const v = chat_metadata?.imageAutoSeed;
+    return Number.isInteger(v) && v >= 0 ? v : null;
+}
+function getChatSeed() {
+    if (!chat_metadata || typeof chat_metadata !== 'object') return hashSeed(getContext()?.chatId || 'chat');
+    if (peekChatSeed() === null) {
+        chat_metadata.imageAutoSeed = randomSeed();
+        try { saveMetadataDebounced(); } catch { /* ignore */ }
+    }
+    return chat_metadata.imageAutoSeed;
+}
+function setChatSeed(value) {
+    if (!chat_metadata || typeof chat_metadata !== 'object') return null;
+    chat_metadata.imageAutoSeed = Math.max(0, Math.floor(Number(value) || 0));
+    try { saveMetadataDebounced(); } catch { /* ignore */ }
+    return chat_metadata.imageAutoSeed;
+}
+async function resolveSeed(prompt) {
+    const mode = String(extension_settings[extensionName]?.seedMode || 'chat');
+    if (mode === 'workflow') return null;
+    if (mode === 'random') return randomSeed();
+    const base = getChatSeed();
+    if (mode === 'character' && typeof window.ff4VirGetPicCopies === 'function') {
+        try {
+            const copies = await window.ff4VirGetPicCopies();
+            const names = Object.values(copies || {}).map(c => c?.name).filter(n => n && new RegExp('\\b' + String(n).replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'i').test(String(prompt || '')));
+            if (names.length === 1) return hashSeed(`${base}:${names[0].toLowerCase()}`);
+        } catch { /* ignore */ }
+    }
+    return base;
+}
+window.stImageAutoGenWaitForVir = waitForVirParse;
+window.stImageAutoGenResolveSeed = resolveSeed;
+window.stImageAutoGenChatSeed = { get: getChatSeed, set: setChatSeed, peek: peekChatSeed, reroll: () => setChatSeed(randomSeed()) };
+
+let _lastSeenPreset = '';
 eventSource.on(event_types.GENERATION_STARTED, (type, options = {}, dryRun = false) => {
+    _lastGenStartedAt = Date.now();
+    // 1.22.0: the profile also follows the preset name seen at generation start (PRESET_CHANGED is not always
+    // delivered; seen after a /preset slash command).
+    try {
+        const name = String(getContext()?.chatCompletionSettings?.preset_settings_openai || '');
+        if (name && name !== _lastSeenPreset) { _lastSeenPreset = name; followPreset(name); }
+    } catch { /* ignore */ }
     _picMissEligible = !dryRun && !['quiet', 'impersonate'].includes(type)
         && !options?.quiet_prompt && !options?.quietImage;
 });
@@ -1428,6 +1657,13 @@ eventSource.on(event_types.GENERATION_ENDED, () => {
 // Initial registration + refresh hooks. The Prompt Manager reads its
 // collection at generation time, so we only need to keep our entry up to date.
 eventSource.on(event_types.APP_READY, () => { refreshImagePromptInjection(); });
+// The image profile follows the chat-completion preset (profileForPreset): on every preset change and once at boot.
+eventSource.on(event_types.PRESET_CHANGED, (data = {}) => { if (data?.apiId === 'openai') followPreset(data.name); });
+eventSource.on(event_types.APP_READY, () => { try { followPreset(getContext()?.chatCompletionSettings?.preset_settings_openai); } catch { /* ignore */ } });
+// Lazy activation: this module can load after APP_READY and even after a preset change (seen 2026-11-05: "Activating
+// extension" logged in the same second as preset_changed, and the profile stayed Krea2 under an Anima preset). So the
+// current preset is followed once right here as well; before settings exist the name is empty and nothing happens.
+try { followPreset(getContext()?.chatCompletionSettings?.preset_settings_openai); } catch { /* ignore */ }
 eventSource.on(event_types.CHAT_CHANGED, () => { refreshImagePromptInjection(); });
 eventSource.on(event_types.SETTINGS_UPDATED, () => { refreshImagePromptInjection(); });
 window.stImageAutoGenTracker = window.stImageAutoGenTracker || new Map();
@@ -1441,8 +1677,10 @@ window.stImageAutoGenStatuses = window.stImageAutoGenStatuses || new Map();
 // that require the quality prefix or whose text encoder mis-handles
 // people-count mismatches.
 window.stImageAutoGenBuildEffectivePrompt = buildEffectivePrompt;
+window.stImageAutoGenEditNothingMigration = applyEditNothingMigration;
 window.stImageAutoGenGetCharacterSDPrefix = getCharacterSDPrefix;
 window.stImageAutoGenGetProfile = getProfileName;
+window.stImageAutoGenFollowPreset = followPreset;
 window.stImageAutoGenLockLookSentences = lockLookSentences;
 // Sequential generation queue — prevents flooding ComfyUI with parallel requests
 // which causes model unload/reload thrashing
@@ -1502,6 +1740,9 @@ async function runQueuedGeneration({ key, prompt, insertType, imageType, resolve
             height: String(dims.height),
         };
         if (negative) cmdArgs.negative = negative;
+        const seed = await resolveSeed(prompt);
+        if (seed !== null) cmdArgs.seed = String(seed);
+        window.stImageAutoGenSent.set(key, { effective: effectivePrompt, seed, dims });
         debugLog('runQueuedGeneration', { key, dims, hasNegative: !!negative, effectiveLen: effectivePrompt.length });
         const promise = command.callback(cmdArgs, effectivePrompt);
         const imageUrl = await promise;
@@ -2087,6 +2328,8 @@ eventSource.on(event_types.STREAM_TOKEN_RECEIVED, async function () {
     if (!extension_settings[extensionName] || extension_settings[extensionName].insertType === INSERT_TYPE.DISABLED) return;
     if (isChatDisabled()) return;
     if (extension_settings[extensionName].skipStreamingPregeneration) return;
+    // 1.22.0: mid-stream drawing only in 'stream-draft' mode; 'vir-first' waits for the reply's packet.
+    if (String(extension_settings[extensionName].drawMode || 'vir-first') !== 'stream-draft') return;
     const context = getContext();
     const msgId = context.chat.length - 1;
     const message = context.chat[msgId];
@@ -2131,6 +2374,116 @@ eventSource.on(event_types.STREAM_TOKEN_RECEIVED, async function () {
 
 // 监听消息接收事件负责清理漏网之鱼
 eventSource.on(event_types.MESSAGE_RECEIVED, handleIncomingMessage);
+// 1.24.0: FF4 VIR's two-request mode writes the picture prompts in a second request and places the model's
+// <pic prompt> tags into the reply after it has ended. VIR announces that with 'ff4-vir:pics-placed'; the tags are
+// then drawn exactly like tags that arrived with the reply (nothing about the prompt changes).
+eventSource.on('ff4-vir:pics-placed', (data) => {
+    const id = Number(data?.messageId);
+    if (!Number.isInteger(id) || !(getContext().chat || [])[id]) return undefined;
+    // 1.25.0: said out loud. Before, a chat with pictures switched off simply drew nothing (2026-11-26).
+    if (isChatDisabled()) {
+        toastr.warning('The picture prompts are written, but pictures are switched off for this chat. Click a picture placeholder in the reply to switch them on and draw.', 'Image Auto Generation', { timeOut: 12000 });
+        return undefined;
+    }
+    return handleIncomingMessage(id, 'ff4-vir', { messageId: id });
+});
+
+// 1.25.0 — what a reply's pictures are doing right now ('drawing' | 'failed' | 'done'), for the placeholders FF4 VIR
+// shows at the picture positions. Kept per message object, so a swipe or a reload starts clean.
+const msgDrawState = new WeakMap();
+function setMessageDrawState(message, state) {
+    if (!message || typeof message !== 'object') return;
+    if (state) msgDrawState.set(message, state); else msgDrawState.delete(message);
+}
+function hasUndrawnPicTag(message) {
+    return /<pic\b[^>]*\bprompt\s*=/i.test(String(message?.mes || '').replace(/<think>[\s\S]*?(?:<\/think>|$)/gi, ''));
+}
+function messageDrawState(messageId) {
+    const message = (getContext().chat || [])[Number(messageId)];
+    if (!message || message.is_user) return 'done';
+    const st = msgDrawState.get(message);
+    if (st === 'drawing' || st === 'failed') return st;
+    if (extension_settings[extensionName]?.insertType !== INSERT_TYPE.REPLACE) return 'done';   // tags stay in the text in the other modes
+    return hasUndrawnPicTag(message) ? 'idle' : 'done';
+}
+/** Re-renders a reply whose placeholders are on screen, so they show the new state. Never while it is being edited. */
+function refreshPicSlots(messageId, message) {
+    try {
+        if (typeof document === 'undefined' || getContext().chat?.[messageId] !== message) return;
+        const el = document.querySelector(`#chat .mes[mesid="${messageId}"]`);
+        if (!el || !el.querySelector('.custom-ff4-pic-slot') || el.querySelector('#curEditTextarea')) return;
+        updateMessageBlock(messageId, message);
+    } catch { /* cosmetic */ }
+}
+/** The slot number of a picture = its position among the pictures of the reply (drawn ones and tags), so a picture
+ *  added later (a second request-2 run, a retry) never takes the number of one that is already there. */
+function picSlotIndex(mes, originalTag, fallback) {
+    const text = String(mes || '');
+    const at = originalTag ? text.indexOf(originalTag) : -1;
+    if (at < 0) return fallback;
+    const before = text.slice(0, at);
+    return (before.match(/!\[generated image\]\(/g) || []).length + (before.match(/<pic\b[^>]*\bprompt\s*=/gi) || []).length;
+}
+/** Draws the picture tags of one reply (the last one or an older one). Used by the placeholders and by FF4 VIR. */
+async function drawMessage(messageId, { manual = true } = {}) {
+    const cfg = extension_settings[extensionName];
+    const id = Number(messageId);
+    const message = (getContext().chat || [])[id];
+    if (!cfg || cfg.insertType === INSERT_TYPE.DISABLED) { toastr.warning('Image Auto Generation is switched off (insert mode: disabled).'); return { ok: false, reason: 'disabled' }; }
+    if (isChatDisabled()) { toastr.warning('Pictures are switched off for this chat.'); return { ok: false, reason: 'chat-off' }; }
+    if (!message || message.is_user) return { ok: false, reason: 'no reply at that index' };
+    if (msgDrawState.get(message) === 'drawing') return { ok: false, reason: 'already drawing' };
+    if (!hasUndrawnPicTag(message)) return { ok: false, reason: 'no picture tag left in that reply' };
+    await handleIncomingMessage(id, 'manual', { messageId: id, manual });
+    return { ok: true };
+}
+
+// Show the model its own pictures. The preset's history cleanup removes image links and <pic> tags from every reply,
+// so the model read a picture-less history and copied it (2026-10-26: pictures per reply 1.8 -> 0.8 once the picture
+// rules moved to the cached top of the prompt). The newest reply in the prompt gets its <pic> tags back, rebuilt from
+// extra.inlineImagePrompts at the place each image stood; older replies stay stripped. Turn off with
+// extension_settings['st-image-auto-generation'].restoreLatestPics = false.
+const PIC_IMAGE_MD_RE = /!\[[^\]]*\]\([^)]*\)/g;
+function restoreLatestPicTags(eventData) {
+    try {
+        const cfg = extension_settings[extensionName];
+        if (!cfg || cfg.restoreLatestPics === false || cfg.insertType === INSERT_TYPE.DISABLED || isChatDisabled()) return;
+        const prompt = eventData?.chat;
+        if (!Array.isArray(prompt)) return;
+        // 1.24.0: in FF4 VIR's two-request mode the story request never sees a full picture prompt.
+        if (window.ff4VirTwoPassActive?.()) return;
+        const at = prompt.findLastIndex(m => m?.role === 'assistant' && typeof m.content === 'string');
+        if (at < 0 || /<pic\b/i.test(prompt[at].content)) return;
+        const chat = getContext().chat || [];
+        // The newest assistant entry is usually the last reply; on a swipe it is the one before. Match by text.
+        for (let i = chat.length - 1, checked = 0; i >= 0 && checked < 3; i--) {
+            const m = chat[i];
+            if (!m || m.is_user || m.is_system) continue;
+            checked++;
+            const prompts = m.extra?.inlineImagePrompts;
+            const parts = String(m.mes || '').split(PIC_IMAGE_MD_RE);
+            if (!prompts || parts.length < 2) continue;
+            const keys = Object.keys(prompts).sort((a, b) => Number(a.replace(/\D+/g, '')) - Number(b.replace(/\D+/g, '')));
+            if (keys.length !== parts.length - 1) continue;
+            let content = prompt[at].content, from = 0, placed = 0;
+            for (let k = 0; k < keys.length; k++) {
+                const anchor = parts[k].trimEnd().slice(-60);
+                const pos = anchor.length >= 20 ? content.indexOf(anchor, from) : -1;
+                if (pos < 0) continue;
+                const type = normalizeImageType(m.extra?.inlineImageTypes?.[keys[k]] || 'scene');
+                const tag = `\n\n<pic prompt="${String(prompts[keys[k]]).replace(/"/g, "'")}" type="${type}">`;
+                const end = pos + anchor.length;
+                content = content.slice(0, end) + tag + content.slice(end);
+                from = end + tag.length; placed++;
+            }
+            if (placed) { prompt[at].content = content; debugLog(`restored ${placed} pic tag(s) in the newest reply of the prompt`); }
+            return;
+        }
+    } catch (err) {
+        console.warn(`[${extensionName}] restoreLatestPicTags failed`, err);
+    }
+}
+eventSource.on(event_types.CHAT_COMPLETION_PROMPT_READY, restoreLatestPicTags);
 window.stImageAutoGenRecovery = window.stImageAutoGenRecovery || new Map();
 
 function scheduleLatestUnrenderedPicRecovery(reason = 'chat') {
@@ -2178,7 +2531,7 @@ eventSource.on(event_types.MESSAGE_SWIPED, () => scheduleLatestUnrenderedPicReco
  * @param {number} [eventMessageId] Message id from MESSAGE_RECEIVED.
  * @param {string} [eventType] SillyTavern passes 'first_message' for a greeting.
  */
-async function handleIncomingMessage(eventMessageId, eventType) {
+async function handleIncomingMessage(eventMessageId, eventType, opts = {}) {
     // 确保设置对象存在
     if (
         !extension_settings[extensionName] ||
@@ -2193,7 +2546,8 @@ async function handleIncomingMessage(eventMessageId, eventType) {
     }
 
     const context = getContext();
-    const messageId = context.chat.length - 1;
+    // 1.25.0: an explicit target (FF4 VIR after request 2, a clicked placeholder); otherwise the last message as before.
+    const messageId = Number.isInteger(opts?.messageId) ? opts.messageId : context.chat.length - 1;
     const message = context.chat[messageId];
 
     // 检查是否是AI消息
@@ -2213,7 +2567,7 @@ async function handleIncomingMessage(eventMessageId, eventType) {
     // would be built from whatever VIR happens to exist and match nothing in
     // the scene.
     const isGreeting = eventType === 'first_message' || messageId === 0;
-    const fallbackResult = await ensureInlinePicTags(messageId, message, { allowFallback: !isGreeting });
+    const fallbackResult = await ensureInlinePicTags(messageId, message, { allowFallback: !isGreeting && !opts?.manual && messageId === context.chat.length - 1 });
     if (fallbackResult.insertedCount > 0 && fallbackResult.finalText) {
         message.mes = fallbackResult.finalText;
     }
@@ -2253,11 +2607,18 @@ async function handleIncomingMessage(eventMessageId, eventType) {
         console.warn(`[${extensionName}] Ignored ${matches.length} <pic> tag(s) with empty prompt.`);
     }
     if (validMatches.length > 0) {
+        setMessageDrawState(message, 'drawing');
+        refreshPicSlots(messageId, message);
         // 延迟执行图片生成，确保消息首先显示出来
         setTimeout(async () => {
+            let failedCount = 0, skippedCount = 0;
+            const jobKeys = [];
             try {
                 toastr.info(`Generating ${validMatches.length} images...`);
                 const insertType = extension_settings[extensionName].insertType;
+                // 1.22.0: vir-first. Wait until FF4 VIR has stored this reply's packet (or the timeout) before drawing.
+                const virGate = await gateOnVir(messageId, isGreeting);
+                upsertLastPicAudit({ messageId, virGate });
 
                 // Initialize message.extra
                 if (!message.extra) {
@@ -2283,6 +2644,7 @@ async function handleIncomingMessage(eventMessageId, eventType) {
 
                     let imageUrl = null;
                     const key = makeImageJobKey(messageId, picTagIndex, prompt, slotImageType);
+                    jobKeys.push(key);
 
                     // Recover the background promise and await its completion safely!
                     if (window.stImageAutoGenTracker && window.stImageAutoGenTracker.has(key)) {
@@ -2311,6 +2673,9 @@ async function handleIncomingMessage(eventMessageId, eventType) {
                             height: String(dims.height),
                         };
                         if (negativeFb) cmdArgsFb.negative = negativeFb;
+                        const seedFb = await resolveSeed(prompt);
+                        if (seedFb !== null) cmdArgsFb.seed = String(seedFb);
+                        window.stImageAutoGenSent.set(key, { effective: effectivePrompt, seed: seedFb, dims });
                         const promise = command.callback(cmdArgsFb, effectivePrompt);
                         window.stImageAutoGenTracker.set(key, promise);
                         imageUrl = await promise;
@@ -2321,6 +2686,10 @@ async function handleIncomingMessage(eventMessageId, eventType) {
 
                     if (!imageUrl || typeof imageUrl !== 'string' || !imageUrl.trim()) {
                         setImageJobStatus(key, 'failed');
+                        // 1.25.0: a failed draw is counted and forgotten, so a retry draws it again instead of
+                        // getting the same empty result from the tracker.
+                        failedCount++;
+                        window.stImageAutoGenTracker.delete(key);
                         console.warn(`[${extensionName}] No image URL returned from /sd for prompt: ${prompt}`);
                         continue;
                     }
@@ -2328,9 +2697,11 @@ async function handleIncomingMessage(eventMessageId, eventType) {
                     const currentTarget = context.chat[messageId];
                     if (!currentTarget || currentTarget.is_user || currentTarget !== message) {
                         setImageJobStatus(key, 'skipped');
+                        skippedCount++;
                         console.warn(`[${extensionName}] Skipped image because target message ${messageId} changed or disappeared.`);
                         continue;
                     }
+                    const slotKey = 'inline_img_' + picSlotIndex(message.mes, originalTag, picTagIndex);
 
                     if (insertType === INSERT_TYPE.INLINE) {
                         // INLINE mode: push to media array (appears as gallery attachment below text)
@@ -2351,9 +2722,14 @@ async function handleIncomingMessage(eventMessageId, eventType) {
                         message.extra.media_index = message.extra.media.length - 1;
                         message.extra.inline_image = true;
                         message.extra.title = prompt;
-                        message.extra.inlineImagePrompts['inline_img_' + picTagIndex] = prompt;
-                        message.extra.inlineImageTypes['inline_img_' + picTagIndex] = slotImageType;
-                        message.extra.inlineImageVariants['inline_img_' + picTagIndex] = [imageUrl];
+                        message.extra.inlineImagePrompts[slotKey] = prompt;
+                        message.extra.inlineImageTypes[slotKey] = slotImageType;
+                        const sent = window.stImageAutoGenSent.get(key);
+                        if (sent) {
+                            (message.extra.inlineImageEffective = message.extra.inlineImageEffective || {})[slotKey] = sent.effective;
+                            (message.extra.inlineImageSeeds = message.extra.inlineImageSeeds || {})[slotKey] = sent.seed;
+                        }
+                        message.extra.inlineImageVariants[slotKey] = [imageUrl];
 
                         // Update UI
                         appendMediaToMessage(message, messageElement);
@@ -2371,6 +2747,7 @@ async function handleIncomingMessage(eventMessageId, eventType) {
                         }
                         if (!String(message.mes || '').includes(originalTag)) {
                             setImageJobStatus(key, 'skipped');
+                            skippedCount++;
                             console.warn(`[${extensionName}] Original <pic> tag was not found in target message ${messageId}`);
                             continue;
                         }
@@ -2378,9 +2755,14 @@ async function handleIncomingMessage(eventMessageId, eventType) {
                         // Store the prompt in extra.title so the inline image viewer
                         // can recover it for regeneration (same as INLINE mode)
                         message.extra.title = prompt;
-                        message.extra.inlineImagePrompts['inline_img_' + picTagIndex] = prompt;
-                        message.extra.inlineImageTypes['inline_img_' + picTagIndex] = slotImageType;
-                        message.extra.inlineImageVariants['inline_img_' + picTagIndex] = [imageUrl];
+                        message.extra.inlineImagePrompts[slotKey] = prompt;
+                        message.extra.inlineImageTypes[slotKey] = slotImageType;
+                        const sent = window.stImageAutoGenSent.get(key);
+                        if (sent) {
+                            (message.extra.inlineImageEffective = message.extra.inlineImageEffective || {})[slotKey] = sent.effective;
+                            (message.extra.inlineImageSeeds = message.extra.inlineImageSeeds || {})[slotKey] = sent.seed;
+                        }
+                        message.extra.inlineImageVariants[slotKey] = [imageUrl];
 
                         // Only encode spaces and parens in the URL — do NOT use encodeURI
                         // because it breaks @ and other valid path chars in ComfyUI filenames
@@ -2408,13 +2790,31 @@ async function handleIncomingMessage(eventMessageId, eventType) {
                         setImageJobStatus(key, 'done');
                     }
                 }
-                toastr.success(
-                    `${validMatches.length} images generated successfully`,
-                );
+                // 1.25.0: the result as it is. Before, this said "N images generated successfully" even when some failed.
+                const drawn = validMatches.length - failedCount - skippedCount;
+                if (failedCount > 0) {
+                    setMessageDrawState(message, 'failed');
+                    toastr.warning(`${drawn} of ${validMatches.length} pictures drawn, ${failedCount} failed. Click the picture placeholder in the reply (or use the image tools) to try again.`, 'Image Auto Generation', { timeOut: 12000 });
+                } else {
+                    setMessageDrawState(message, 'done');
+                    if (drawn > 0) toastr.success(`${drawn} image${drawn === 1 ? '' : 's'} generated successfully`);
+                }
+                refreshPicSlots(messageId, message);
             } catch (error) {
+                setMessageDrawState(message, 'failed');
+                for (const k of jobKeys) { if (window.stImageAutoGenStatuses.get(k)?.status !== 'done') window.stImageAutoGenTracker.delete(k); }
+                refreshPicSlots(messageId, message);
                 toastr.error(`Image generation error: ${error}`);
                 console.error('Image generation error:', error);
             }
         }, Math.max(0, parseInt(extension_settings[extensionName].generationDelayMs) || 0));
     }
 }
+
+// 1.25.0 — a small API for other extensions (FF4 VIR's picture placeholders).
+window.stImageAutoGen = {
+    drawMessage,
+    state: messageDrawState,
+    isChatDisabled,
+    setChatDisabled(disabled) { setChatDisabled(!!disabled); try { updateUI(); } catch { /* panel not open */ } },
+};
